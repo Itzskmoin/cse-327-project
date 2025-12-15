@@ -1,0 +1,479 @@
+# core/views.py - FULL CODE
+from rest_framework import viewsets, status
+from rest_framework.permissions import IsAuthenticated, AllowAny
+from rest_framework.response import Response
+from rest_framework.decorators import action
+from rest_framework.views import APIView
+from rest_framework.exceptions import PermissionDenied
+from django.shortcuts import get_object_or_404
+from django.contrib.auth import authenticate
+from django.core.validators import validate_email
+from django.core.exceptions import ValidationError
+from rest_framework_simplejwt.tokens import RefreshToken
+from .models import *
+from .serializers import *
+
+# Auth
+class RegisterView(APIView):
+    permission_classes = [AllowAny]
+    VALID_ROLES = ['customer', 'rider', 'restaurant', 'admin']
+
+    def post(self, request):
+        email = request.data.get("email")
+        password = request.data.get("password")
+        first_name = request.data.get("first_name", "").strip()
+        role = request.data.get("role", "customer")
+
+        # Validate required fields
+        if not email or not password:
+            return Response({"error": "Email and password required"}, status=400)
+
+        # Validate email format
+        try:
+            validate_email(email)
+        except ValidationError:
+            return Response({"error": "Invalid email format"}, status=400)
+
+        # Validate password length
+        if len(password) < 8:
+            return Response({"error": "Password must be at least 8 characters"}, status=400)
+
+        # Validate role
+        if role not in self.VALID_ROLES:
+            return Response({
+                "error": f"Invalid role. Must be one of: {', '.join(self.VALID_ROLES)}"
+            }, status=400)
+
+        # Check if email already exists
+        if User.objects.filter(email=email).exists():
+            return Response({"error": "Email already taken"}, status=400)
+
+        # Create user
+        user = User.objects.create_user(
+            username=email,
+            email=email,
+            password=password,
+            first_name=first_name,
+            role=role
+        )
+
+        refresh = RefreshToken.for_user(user)
+        return Response({
+            'refresh': str(refresh),
+            'access': str(refresh.access_token),
+            'user': UserSerializer(user).data
+        }, status=201)
+
+class LoginView(APIView):
+    permission_classes = [AllowAny]
+
+    def post(self, request):
+        email = request.data.get("email")
+        password = request.data.get("password")
+
+        # Validate required fields
+        if not email or not password:
+            return Response({"error": "Email and password required"}, status=400)
+
+        # Authenticate user
+        user = authenticate(username=email, password=password)
+        if user:
+            refresh = RefreshToken.for_user(user)
+            return Response({
+                'refresh': str(refresh),
+                'access': str(refresh.access_token),
+                'user': UserSerializer(user).data
+            })
+        
+        # Return generic error for security (prevents user enumeration)
+        return Response({'error': 'Invalid credentials'}, status=401)
+
+class ProfileView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        serializer = UserSerializer(request.user)
+        return Response(serializer.data)
+
+    def put(self, request):
+        serializer = UserSerializer(request.user, data=request.data, partial=True)
+        if serializer.is_valid():
+            serializer.save()
+            return Response(serializer.data)
+        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+# Customer
+class HomeView(viewsets.ViewSet):
+    permission_classes = [IsAuthenticated]
+
+    def list(self, request):
+        # Mock data for Figma home
+        banners = [{'id': 1, 'image': 'banner.jpg'}]
+        popular_foods = Food.objects.order_by('-id')[:5]
+        nearby_restaurants = Restaurant.objects.filter(is_approved=True)[:5]
+        categories = Category.objects.all()[:10]
+        return Response({
+            'banners': banners,
+            'popular_foods': FoodSerializer(popular_foods, many=True, context={'request': request}).data,
+            'nearby_restaurants': RestaurantSerializer(nearby_restaurants, many=True, context={'request': request}).data,
+            'categories': CategorySerializer(categories, many=True, context={'request': request}).data
+        })
+
+class RestaurantViewSet(viewsets.ReadOnlyModelViewSet):
+    queryset = Restaurant.objects.filter(is_approved=True)
+    serializer_class = RestaurantSerializer
+    permission_classes = [IsAuthenticated]
+
+class FoodViewSet(viewsets.ReadOnlyModelViewSet):
+    queryset = Food.objects.all()
+    serializer_class = FoodSerializer
+    permission_classes = [IsAuthenticated]
+
+class CartViewSet(viewsets.ViewSet):
+    permission_classes = [IsAuthenticated]
+
+    def list(self, request):
+        cart, _ = Cart.objects.get_or_create(user=request.user)
+        serializer = CartSerializer(cart)
+        data = serializer.data
+        data['delivery_fee'] = 5.00
+        data['total'] = data['subtotal'] + data['delivery_fee']
+        return Response(data)
+
+    def create(self, request):
+        cart, _ = Cart.objects.get_or_create(user=request.user)
+        food = get_object_or_404(Food, id=request.data['food_id'])
+        item, created = CartItem.objects.get_or_create(cart=cart, food=food)
+        if not created:
+            item.quantity += request.data.get('quantity', 1)
+        item.variants = request.data.get('variants', [])
+        item.addons = request.data.get('addons', [])
+        item.save()
+        return Response(CartSerializer(cart).data)
+
+    @action(detail=False, methods=['delete'])
+    def clear(self, request):
+        cart = get_object_or_404(Cart, user=request.user)
+        cart.items.all().delete()
+        return Response({'message': 'Cleared'})
+
+class CheckoutView(viewsets.ViewSet):
+    permission_classes = [IsAuthenticated]
+
+    def create(self, request):
+        cart = get_object_or_404(Cart, user=request.user)
+        if not cart.items.exists():
+            return Response({'error': 'Empty cart'}, status=400)
+        address = get_object_or_404(Address, id=request.data['address_id'])
+        items = [{'food_id': item.food.id, 'quantity': item.quantity, 'variants': item.variants, 'addons': item.addons} for item in cart.items.all()]
+        subtotal = sum(item.food.price * item.quantity for item in cart.items.all())
+        delivery_fee = 5.00
+        total = subtotal + delivery_fee
+        order = Order.objects.create(
+            user=request.user,
+            restaurant=cart.items.first().food.restaurant,
+            address=address,
+            items=items,
+            subtotal=subtotal,
+            delivery_fee=delivery_fee,
+            total=total,
+            payment_method=request.data['payment_method'],
+            note=request.data.get('note')
+        )
+        cart.items.all().delete()
+        Notification.objects.create(user=request.user, message='Order placed!')
+        return Response({'order_id': order.id, 'status': order.status})
+
+class AddressViewSet(viewsets.ModelViewSet):
+    serializer_class = AddressSerializer
+    permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        return Address.objects.filter(user=self.request.user)
+
+    def perform_create(self, serializer):
+        serializer.save(user=self.request.user)
+
+class OrderViewSet(viewsets.ModelViewSet):
+    serializer_class = OrderSerializer
+    permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        return Order.objects.filter(user=self.request.user)
+
+    @action(detail=True, methods=['post'])
+    def cancel(self, request, pk=None):
+        order = self.get_object()
+        if order.status not in ['pending', 'preparing']:
+            return Response({'error': 'Cannot cancel'}, status=400)
+        order.status = 'cancelled'
+        order.save()
+        return Response({'message': 'Cancelled'})
+
+    @action(detail=True, methods=['post'])
+    def rate(self, request, pk=None):
+        order = self.get_object()
+        if order.status != 'delivered':
+            return Response({'error': 'Not delivered'}, status=400)
+        Review.objects.create(order=order, rating=request.data['rating'], review=request.data.get('review'), images=request.data.get('images', []))
+        return Response({'message': 'Rated'})
+
+    @action(detail=True, methods=['post'])
+    def reorder(self, request, pk=None):
+        old_order = self.get_object()
+        new_order = Order.objects.create(
+            user=request.user,
+            restaurant=old_order.restaurant,
+            address=old_order.address,
+            items=old_order.items,
+            subtotal=old_order.subtotal,
+            delivery_fee=old_order.delivery_fee,
+            total=old_order.total,
+            payment_method=old_order.payment_method,
+            note=old_order.note
+        )
+        return Response({'order_id': new_order.id})
+
+    @action(detail=True, methods=['get'])
+    def timeline(self, request, pk=None):
+        order = self.get_object()
+        # Mock timeline for Figma
+        timeline = [
+            {'status': 'placed', 'time': order.created_at},
+            {'status': 'preparing', 'time': order.updated_at},
+        ]
+        return Response(timeline)
+
+    @action(detail=True, methods=['get'])
+    def track(self, request, pk=None):
+        order = self.get_object()
+        # Mock for Figma map
+        rider_location = {'lat': 37.77, 'lng': -122.41, 'eta': '10 min'}
+        return Response(rider_location)
+
+    @action(detail=True, methods=['get', 'post'])
+    def chat(self, request, pk=None):
+        order = self.get_object()
+        if request.method == 'GET':
+            messages = OrderChatMessage.objects.filter(order=order)
+            return Response(OrderChatMessageSerializer(messages, many=True).data)
+        serializer = OrderChatMessageSerializer(data=request.data)
+        if serializer.is_valid():
+            serializer.save(order=order, sender=request.user)
+            return Response(serializer.data, status=201)
+        return Response(serializer.errors, status=400)
+
+class FavoriteViewSet(viewsets.ModelViewSet):
+    serializer_class = FavoriteSerializer
+    permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        return Favorite.objects.filter(user=self.request.user)
+
+    def perform_create(self, serializer):
+        serializer.save(user=self.request.user)
+
+class NotificationViewSet(viewsets.ReadOnlyModelViewSet):
+    serializer_class = NotificationSerializer
+    permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        return Notification.objects.filter(user=self.request.user)
+
+class PaymentMethodViewSet(viewsets.ModelViewSet):
+    serializer_class = PaymentMethodSerializer
+    permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        return PaymentMethod.objects.filter(user=self.request.user)
+
+    def perform_create(self, serializer):
+        serializer.save(user=self.request.user)
+
+class TransactionViewSet(viewsets.ReadOnlyModelViewSet):
+    serializer_class = TransactionSerializer
+        return Category.objects.filter(restaurant__owner=self.request.user)
+
+    def perform_create(self, serializer):
+        restaurant = get_object_or_404(Restaurant, owner=self.request.user)
+        serializer.save(restaurant=restaurant)
+
+class MenuItemViewSet(viewsets.ModelViewSet):
+    serializer_class = FoodSerializer
+    permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        return Food.objects.filter(restaurant__owner=self.request.user)
+
+    def perform_create(self, serializer):
+        restaurant = get_object_or_404(Restaurant, owner=self.request.user)
+        serializer.save(restaurant=restaurant)
+
+class RestaurantOrderViewSet(viewsets.ReadOnlyModelViewSet):
+    serializer_class = OrderSerializer
+    permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        return Order.objects.filter(restaurant__owner=self.request.user)
+
+    @action(detail=True, methods=['post'])
+    def accept(self, request, pk=None):
+        order = self.get_object()
+        order.status = 'preparing'
+        order.prep_time = request.data['prep_time_minutes']
+        order.save()
+        return Response({'status': order.status})
+
+    @action(detail=True, methods=['post'])
+    def ready(self, request, pk=None):
+        order = self.get_object()
+        order.status = 'ready_for_pickup'
+        order.save()
+        return Response({'status': order.status})
+
+    @action(detail=True, methods=['post'])
+    def reject(self, request, pk=None):
+        order = self.get_object()
+        order.status = 'cancelled'
+        order.save()
+        return Response({'status': order.status})
+
+class RestaurantAnalyticsView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        # Mock for Figma dashboard
+        revenue = 1280
+        orders = 75
+        cancelled = 65
+        deliveries = 357
+        charts = {'pie': {'orders': 81, 'growth': 22, 'revenue': 62}, 'line': [100, 200, 300]}
+        reviews = Review.objects.filter(order__restaurant__owner=request.user)[:3]
+        return Response({'revenue': revenue, 'orders': orders, 'cancelled': cancelled, 'deliveries': deliveries, 'charts': charts, 'reviews': ReviewSerializer(reviews, many=True).data})
+
+class RestaurantReviewViewSet(viewsets.ReadOnlyModelViewSet):
+    serializer_class = ReviewSerializer
+    permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        return Review.objects.filter(order__restaurant__owner=self.request.user)
+
+# Rider
+class RiderAvailabilityView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        request.user.is_online = request.data['is_online']
+        request.user.save()
+        return Response({'message': 'Updated'})
+
+class RiderLocationView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        location, _ = RiderLocation.objects.get_or_create(rider=request.user)
+        location.lat = request.data['lat']
+        location.lng = request.data['lng']
+        location.save()
+        return Response({'message': 'Location updated'})
+
+class RiderProfileView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        return Response(UserSerializer(request.user).data)
+
+    def put(self, request):
+        serializer = UserSerializer(request.user, data=request.data, partial=True)
+        if serializer.is_valid():
+            serializer.save()
+            return Response(serializer.data)
+        return Response(serializer.errors, status=400)
+
+class RiderAvailableOrderViewSet(viewsets.ReadOnlyModelViewSet):
+    serializer_class = OrderSerializer
+    permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        # Mock for Figma
+        return Order.objects.filter(status='ready_for_pickup')
+
+    @action(detail=True, methods=['post'])
+    def accept(self, request, pk=None):
+        order = self.get_object()
+        order.rider = request.user
+        order.status = 'rider_assigned'
+        order.save()
+        return Response({'status': order.status})
+
+class RiderOrderHistoryViewSet(viewsets.ReadOnlyModelViewSet):
+    serializer_class = OrderSerializer
+    permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        return Order.objects.filter(rider=self.request.user)
+
+class RiderEarningsView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        # Mock for Figma
+        total = 500
+        trips = 100
+        return Response({'total_earned': total, 'trips_completed': trips})
+
+# Admin
+class AdminDashboardView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        if request.user.role != 'admin':
+            return Response({'error': 'Access denied'}, status=403)
+        # Mock for Figma dashboard
+        revenue = 1280
+        orders = 75
+        cancelled = 65
+        deliveries = 357
+        charts = {'pie': {'orders': 81, 'growth': 22, 'revenue': 62}, 'line': [100, 200, 300], 'bar': [80, 60, 40], 'map': {'customers': 100}}
+        reviews = Review.objects.all()[:3]
+        return Response({'revenue': revenue, 'orders': orders, 'cancelled': cancelled, 'deliveries': deliveries, 'charts': charts, 'reviews': ReviewSerializer(reviews, many=True).data})
+
+class AdminUserViewSet(viewsets.ModelViewSet):
+    serializer_class = UserSerializer
+    queryset = User.objects.all()
+    permission_classes = [IsAuthenticated]
+
+    def perform_update(self, serializer):
+        if self.request.user.role != 'admin':
+            raise PermissionDenied
+        serializer.save()
+
+class AdminRestaurantViewSet(viewsets.ModelViewSet):
+    serializer_class = RestaurantSerializer
+    queryset = Restaurant.objects.all()
+    permission_classes = [IsAuthenticated]
+
+    @action(detail=True, methods=['post'])
+    def approve(self, request, pk=None):
+        restaurant = self.get_object()
+        restaurant.is_approved = True
+        restaurant.save()
+        return Response({'message': 'Approved'})
+
+class AdminOrderViewSet(viewsets.ModelViewSet):
+    serializer_class = OrderSerializer
+    queryset = Order.objects.all()
+    permission_classes = [IsAuthenticated]
+
+class AdminReviewViewSet(viewsets.ModelViewSet):
+    serializer_class = ReviewSerializer
+    queryset = Review.objects.all()
+    permission_classes = [IsAuthenticated]
+
+class AdminRevenueView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        # Mock for Figma
+        charts = {'line': [100, 200, 300, 400]}
+        return Response({'charts': charts})
